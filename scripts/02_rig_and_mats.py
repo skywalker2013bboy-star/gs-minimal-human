@@ -1,306 +1,231 @@
-"""Phase 2: Smooth 3D Stylized Mannequin Shader + Bold Sharp Black Silhouette Outline + 56-Bone Mixamo/Unity Rig + QA Renders."""
+"""Phase 2: Crisp Cel-Banded Materials, Bold Black Silhouette Outline, and 56-Bone Mixamo Rig (Rigid Per-Segment Weights)."""
 import bpy, math, json
-from mathutils import Vector
+from mathutils import Vector, Euler
 
 ROOT = "/workspace/characters/gs-minimal-human"
 WIP = ROOT + "/wip"
 
 bpy.ops.wm.open_mainfile(filepath=WIP + "/01_mesh.blend")
 scene = bpy.context.scene
-
-body = bpy.data.objects["GS_Minimal_Human_Body"]
-head = bpy.data.objects["GS_Minimal_Human_Head"]
-face_v1 = bpy.data.objects["Face_V1_Line"]
-face_v2 = bpy.data.objects["Face_V2_Almonds"]
-
 with open(WIP + "/landmarks.json") as f:
-    LM = json.load(f)["landmarks"]
+    LM = json.load(f)
 
-def lm_avg(fid, side="L"):
-    return Vector(LM[f"{fid}_{side}"]["avg"])
+body_obj = bpy.data.objects["GS_Minimal_Human_Body"]
+joints_obj = bpy.data.objects["GS_Minimal_Human_Joints"]
+head_obj = bpy.data.objects["GS_Minimal_Human_Head"]
+v1_obj = bpy.data.objects["Face_V1_Line"]
+v2_obj = bpy.data.objects["Face_V2_Almonds"]
 
-# ------------------------------------------------------------------ 1. Smooth 3D Sculptural Mannequin Shader + Bold Sharp Outline
-def make_smooth_3d_mannequin():
-    mat = bpy.data.materials.new("Mannequin_OffWhite_3D")
-    mat.use_nodes = True
-    nt = mat.node_tree
-    nt.nodes.clear()
-
-    out = nt.nodes.new("ShaderNodeOutputMaterial"); out.location = (920, 0)
-
-    # Principled BSDF with soft glossy spec -> ShaderToRGB -> stylized smooth-gradient cel ramp!
-    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled"); bsdf.location = (-320, 120)
-    bsdf.inputs["Base Color"].default_value = (1.0, 1.0, 1.0, 1.0)
-    bsdf.inputs["Roughness"].default_value = 0.36
-    if "Specular IOR Level" in bsdf.inputs:
-        bsdf.inputs["Specular IOR Level"].default_value = 0.55
-
-    s2r = nt.nodes.new("ShaderNodeShaderToRGB"); s2r.location = (0, 120)
-    nt.links.new(bsdf.outputs["BSDF"], s2r.inputs["Shader"])
-
-    # Clean light/shadow split WITH subtle smooth gradient + soft specular highlight (sculptural 3D!)
-    ramp = nt.nodes.new("ShaderNodeValToRGB"); ramp.location = (220, 120)
-    cr = ramp.color_ramp
-    cr.interpolation = 'EASE'
-    cr.elements[0].position = 0.08
-    cr.elements[0].color = (0.56, 0.59, 0.67, 1.0)    # crisp cool-neutral 3D shadow
-    cr.elements[1].position = 0.34
-    cr.elements[1].color = (0.79, 0.805, 0.845, 1.0)  # subtle shadow-to-mid gradient
-    e2 = cr.elements.new(0.46)
-    e2.color = (0.955, 0.948, 0.938, 1.0)             # clean off-white mannequin lit plane
-    e3 = cr.elements.new(0.84)
-    e3.color = (1.0, 0.998, 0.992, 1.0)               # soft specular highlight
-    nt.links.new(s2r.outputs["Color"], ramp.inputs["Fac"])
-
-    # Subtle Fresnel rim highlight so the 3D sculptural silhouette pops cleanly
-    lw = nt.nodes.new("ShaderNodeLayerWeight"); lw.location = (220, -160)
-    lw.inputs["Blend"].default_value = 0.25
-    rim_ramp = nt.nodes.new("ShaderNodeValToRGB"); rim_ramp.location = (430, -160)
-    rim_ramp.color_ramp.interpolation = 'EASE'
-    rim_ramp.color_ramp.elements[0].position = 0.58
-    rim_ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
-    rim_ramp.color_ramp.elements[1].position = 0.92
-    rim_ramp.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
-    nt.links.new(lw.outputs["Facing"], rim_ramp.inputs["Fac"])
-
-    mix_rim = nt.nodes.new("ShaderNodeMix"); mix_rim.data_type = 'RGBA'; mix_rim.blend_type = 'SCREEN'
-    mix_rim.location = (640, 60)
-    mix_rim.inputs["Factor"].default_value = 0.16
-    nt.links.new(ramp.outputs["Color"], mix_rim.inputs["A"])
-    nt.links.new(rim_ramp.outputs["Color"], mix_rim.inputs["B"])
-
-    emit = nt.nodes.new("ShaderNodeEmission"); emit.location = (780, 60)
-    nt.links.new(mix_rim.outputs["Result"], emit.inputs["Color"])
-    nt.links.new(emit.outputs["Emission"], out.inputs["Surface"])
-    mat.diffuse_color = (0.955, 0.948, 0.938, 1.0)
-    return mat
-
-def make_ink_black(name="Ink_Black", shadow_transparent=False, backface_cull=False):
+# ==============================================================================
+# 1. CRISP CEL-BANDED MATERIALS + BOLD UNIFORM BLACK OUTLINE
+# ==============================================================================
+def make_cel_material(name, shadow_col, mid_col, lit_col, hi_col, pos_s=0.22, pos_m=0.42, pos_h=0.88):
     mat = bpy.data.materials.new(name)
     mat.use_nodes = True
     nt = mat.node_tree; nt.nodes.clear()
-    out = nt.nodes.new("ShaderNodeOutputMaterial"); out.location = (400, 0)
-    emit = nt.nodes.new("ShaderNodeEmission"); emit.location = (0, 60)
-    emit.inputs["Color"].default_value = (0.006, 0.006, 0.010, 1.0)
-    if shadow_transparent:
-        lp = nt.nodes.new("ShaderNodeLightPath"); lp.location = (-200, 200)
-        trans = nt.nodes.new("ShaderNodeBsdfTransparent"); trans.location = (0, -80)
-        mix = nt.nodes.new("ShaderNodeMixShader"); mix.location = (220, 0)
-        nt.links.new(lp.outputs["Is Shadow Ray"], mix.inputs["Fac"])
-        nt.links.new(emit.outputs["Emission"], mix.inputs[1])
-        nt.links.new(trans.outputs["BSDF"], mix.inputs[2])
-        nt.links.new(mix.outputs["Shader"], out.inputs["Surface"])
-    else:
-        nt.links.new(emit.outputs["Emission"], out.inputs["Surface"])
-    mat.diffuse_color = (0.01, 0.01, 0.015, 1.0)
-    mat.use_backface_culling = backface_cull
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.inputs["Base Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+    bsdf.inputs["Roughness"].default_value = 0.65
+    bsdf.inputs["Specular IOR Level"].default_value = 0.15
+
+    s2rgb = nt.nodes.new("ShaderNodeShaderToRGB")
+    ramp = nt.nodes.new("ShaderNodeValToRGB")
+    cr = ramp.color_ramp
+    # Crisp flat-ish cel bands (like Blue Scarf Stickman!) so every low-poly facet reads sharply
+    cr.interpolation = 'LINEAR'
+    cr.elements[0].position = pos_s; cr.elements[0].color = shadow_col
+    cr.elements[1].position = pos_m + 0.04; cr.elements[1].color = lit_col
+    e1 = cr.elements.new(pos_m - 0.02); e1.color = mid_col
+    e2 = cr.elements.new(pos_h); e2.color = hi_col
+
+    emis = nt.nodes.new("ShaderNodeEmission")
+    emis.inputs["Strength"].default_value = 1.0
+
+    nt.links.new(bsdf.outputs["BSDF"], s2rgb.inputs["Shader"])
+    nt.links.new(s2rgb.outputs["Color"], ramp.inputs["Fac"])
+    nt.links.new(ramp.outputs["Color"], emis.inputs["Color"])
+    nt.links.new(emis.outputs["Emission"], out.inputs["Surface"])
     return mat
 
-M_SKIN = make_smooth_3d_mannequin()
-M_INK = make_ink_black("Ink_Black", shadow_transparent=False, backface_cull=False)
-M_OUTLINE = make_ink_black("Outline_Black", shadow_transparent=True, backface_cull=True)
+# Clean crisp off-white cel bands (cool blue-grey shadow band + bright crisp white lit face, Blue Scarf Stickman palette!)
+mat_white = make_cel_material(
+    "Figure_White_Cel",
+    shadow_col=(0.68, 0.73, 0.82, 1.0),
+    mid_col=(0.82, 0.86, 0.92, 1.0),
+    lit_col=(0.98, 0.98, 0.99, 1.0),
+    hi_col=(1.00, 1.00, 1.00, 1.0),
+    pos_s=0.14, pos_m=0.34, pos_h=0.86
+)
 
-for ob, mat in [(body, M_SKIN), (head, M_SKIN), (face_v1, M_INK), (face_v2, M_INK)]:
-    ob.data.materials.clear()
-    ob.data.materials.append(mat)
+# Dark charcoal-slate articulated joint cores
+mat_joint = make_cel_material(
+    "Joint_Dark_Cel",
+    shadow_col=(0.10, 0.12, 0.16, 1.0),
+    mid_col=(0.16, 0.19, 0.24, 1.0),
+    lit_col=(0.24, 0.27, 0.33, 1.0),
+    hi_col=(0.30, 0.33, 0.40, 1.0),
+    pos_s=0.15, pos_m=0.38, pos_h=0.88
+)
 
-# Bold, sharp uniform black silhouette outline on body/head (tapered lightly ONLY on thin fingers so fingers stay crisp!)
-vg_ol = body.vertex_groups.new(name="Outline_Weight")
-for v in body.data.vertices:
-    if abs(v.co.x) > 0.35 and v.co.z < 0.85:
-        w = 0.38  # fingers
-    elif abs(v.co.x) > 0.35 and v.co.z < 0.93:
-        w = 0.68  # palm
-    else:
-        w = 1.0   # bold uniform silhouette across head, torso, arms, legs, feet!
-    vg_ol.add([v.index], w, 'REPLACE')
+# Bold Shadow-Transparent Black Silhouette Outline
+mat_outline = bpy.data.materials.new("Outline_Black")
+mat_outline.use_nodes = True
+mat_outline.use_backface_culling = True
+nt = mat_outline.node_tree; nt.nodes.clear()
+out = nt.nodes.new("ShaderNodeOutputMaterial")
+lp = nt.nodes.new("ShaderNodeLightPath")
+trans = nt.nodes.new("ShaderNodeBsdfTransparent")
+blk = nt.nodes.new("ShaderNodeEmission")
+blk.inputs["Color"].default_value = (0.012, 0.014, 0.020, 1.0)
+blk.inputs["Strength"].default_value = 1.0
+mix = nt.nodes.new("ShaderNodeMixShader")
+nt.links.new(lp.outputs["Is Shadow Ray"], mix.inputs["Fac"])
+nt.links.new(blk.outputs["Emission"], mix.inputs[1])
+nt.links.new(trans.outputs["BSDF"], mix.inputs[2])
+nt.links.new(mix.outputs["Shader"], out.inputs["Surface"])
 
-body.data.materials.append(M_OUTLINE)
-ol = body.modifiers.new("Outline", 'SOLIDIFY')
-ol.thickness = 0.0085
-ol.offset = 1.0
-ol.use_flip_normals = True
-ol.use_rim = False
-ol.material_offset = 1
-ol.material_offset_rim = 1
-ol.use_quality_normals = True
-ol.vertex_group = "Outline_Weight"
-ol.thickness_vertex_group = 0.35
+# Crisp Ink Black for V1 Line & V2 Almonds
+mat_ink = bpy.data.materials.new("Ink_Black")
+mat_ink.use_nodes = True
+nt = mat_ink.node_tree; nt.nodes.clear()
+out = nt.nodes.new("ShaderNodeOutputMaterial")
+blk = nt.nodes.new("ShaderNodeEmission")
+blk.inputs["Color"].default_value = (0.012, 0.014, 0.020, 1.0)
+blk.inputs["Strength"].default_value = 1.0
+nt.links.new(blk.outputs["Emission"], out.inputs["Surface"])
 
-head.data.materials.append(M_OUTLINE)
-ol_h = head.modifiers.new("Outline", 'SOLIDIFY')
-ol_h.thickness = 0.0085
-ol_h.offset = 1.0
-ol_h.use_flip_normals = True
-ol_h.use_rim = False
-ol_h.material_offset = 1
-ol_h.material_offset_rim = 1
-ol_h.use_quality_normals = True
+# Assign materials & bold even black outline Solidify modifiers
+body_obj.data.materials.clear()
+body_obj.data.materials.append(mat_white)
+body_obj.data.materials.append(mat_outline)
+mod_b = body_obj.modifiers.new("Outline", 'SOLIDIFY')
+mod_b.thickness = 0.0125
+mod_b.offset = 1.0
+mod_b.use_flip_normals = True
+mod_b.material_offset = 1
+mod_b.vertex_group = "OutlineScale"
 
-# ------------------------------------------------------------------ 2. 56-Bone Mixamo / Unity-Humanoid Rig (1.796m adult male)
+joints_obj.data.materials.clear()
+joints_obj.data.materials.append(mat_joint)
+joints_obj.data.materials.append(mat_outline)
+mod_j = joints_obj.modifiers.new("Outline", 'SOLIDIFY')
+mod_j.thickness = 0.0090
+mod_j.offset = 1.0
+mod_j.use_flip_normals = True
+mod_j.material_offset = 1
+
+head_obj.data.materials.clear()
+head_obj.data.materials.append(mat_white)
+head_obj.data.materials.append(mat_outline)
+mod_h = head_obj.modifiers.new("Outline", 'SOLIDIFY')
+mod_h.thickness = 0.0130
+mod_h.offset = 1.0
+mod_h.use_flip_normals = True
+mod_h.material_offset = 1
+
+for fo in [v1_obj, v2_obj]:
+    fo.data.materials.clear()
+    fo.data.materials.append(mat_ink)
+
+# ==============================================================================
+# 2. 56-BONE MIXAMO / UNITY-HUMANOID ARMATURE (GS_Minimal_Human_Rig)
+# ==============================================================================
 arm_data = bpy.data.armatures.new("GS_Minimal_Human_Rig")
-arm = bpy.data.objects.new("GS_Minimal_Human_Rig", arm_data)
-scene.collection.objects.link(arm)
-bpy.context.view_layer.objects.active = arm
+arm_obj = bpy.data.objects.new("GS_Minimal_Human_Rig", arm_data)
+scene.collection.objects.link(arm_obj)
+bpy.context.view_layer.objects.active = arm_obj
 bpy.ops.object.mode_set(mode='EDIT')
 eb = arm_data.edit_bones
 
-def add_bone(name, head_pt, tail_pt, parent=None, connect=False, deform=True):
+def add_bone(name, head, tail, parent=None, connected=False):
     b = eb.new(name)
-    b.head = Vector(head_pt); b.tail = Vector(tail_pt)
-    b.use_deform = deform
+    b.head = Vector(head)
+    b.tail = Vector(tail)
     if parent:
-        b.parent = eb[parent]; b.use_connect = connect
+        b.parent = eb[parent]
+        b.use_connect = connected
     return b
 
-# Core spine & head
-add_bone("Hips",   (0.0, -0.015, 0.910), (0.0, -0.015, 1.030))
-add_bone("Spine",  (0.0, -0.015, 1.030), (0.0, -0.012, 1.155), "Hips", True)
-add_bone("Spine1", (0.0, -0.012, 1.155), (0.0, -0.010, 1.285), "Spine", True)
-add_bone("Spine2", (0.0, -0.010, 1.285), (0.0, -0.012, 1.405), "Spine1", True)
-add_bone("Neck",   (0.0, -0.012, 1.405), (0.0, -0.012, 1.505), "Spine2", True)
-add_bone("Head",   (0.0, -0.012, 1.505), (0.0, -0.012, 1.795), "Neck", True)
+hc = Vector(LM["head_center"])
+sh_l = Vector(LM["shoulder_l"]); el_l = Vector(LM["elbow_l"]); wr_l = Vector(LM["wrist_l"])
+hp_l = Vector(LM["hip_l"]); kn_l = Vector(LM["knee_l"]); an_l = Vector(LM["ankle_l"])
 
-for side_name, sx in [("Left", 1.0), ("Right", -1.0)]:
-    def pt(x, y, z): return (sx * x, y, z)
-    sh = Vector(pt(0.195, 0.025, 1.355))
-    el = Vector(pt(0.325, 0.026, 1.145))
-    wr = Vector(pt(0.412, 0.010, 0.930))
-    ht = Vector(pt(0.426, -0.006, 0.835))
+# Spine chain (6 bones)
+add_bone("Hips",   (0, 0, 0.925), (0, 0, 1.010))
+add_bone("Spine",  (0, 0, 1.010), (0, 0, 1.125), "Hips", True)
+add_bone("Spine1", (0, 0, 1.125), (0, 0, 1.285), "Spine", True)
+add_bone("Spine2", (0, 0, 1.285), (0, 0, LM["neck_bot"]), "Spine1", True)
+add_bone("Neck",   (0, 0, LM["neck_bot"]), (0, 0, LM["neck_top"]), "Spine2", True)
+add_bone("Head",   (0, 0, LM["neck_top"]), (0, 0, hc.z + LM["head_r"]), "Neck", True)
 
-    add_bone(f"{side_name}Shoulder",     pt(0.045, 0.012, 1.365), sh, "Spine2", False)
-    add_bone(f"{side_name}Arm",          sh, el, f"{side_name}Shoulder", True)
-    add_bone(f"{side_name}ArmTwist",     sh.lerp(el, 0.5), el, f"{side_name}Arm", False)
-    add_bone(f"{side_name}ForeArm",      el, wr, f"{side_name}Arm", True)
-    add_bone(f"{side_name}ForeArmTwist", el.lerp(wr, 0.5), wr, f"{side_name}ForeArm", False)
-    add_bone(f"{side_name}Hand",         wr, ht, f"{side_name}ForeArm", True)
+# Arms + Twist + 30 Finger bones + Legs (50 bones -> total 56!)
+for side, sg in [("Left", 1.0), ("Right", -1.0)]:
+    sh = Vector((sh_l.x * sg, sh_l.y, sh_l.z))
+    el = Vector((el_l.x * sg, el_l.y, el_l.z))
+    wr = Vector((wr_l.x * sg, wr_l.y, wr_l.z))
+    h_dir = (wr - el).normalized()
+    h_fwd = Vector((0.0, -1.0, 0.0))
+    h_out = h_dir.cross(h_fwd).normalized() * sg
+    if h_out.z < 0: h_out = -h_out
 
-    # 5 Fingers x 3 joints each (placed directly from face set landmarks!)
-    f_fs = {
-        "Thumb":  (359, 285, 284),
-        "Index":  (278, 283, 282),
-        "Middle": (277, 279, 272),
-        "Ring":   (280, 274, 275),
-        "Pinky":  (281, 286, 276),
-    }
-    s_key = "L" if sx > 0 else "R"
-    for fname, (f1, f2, f3) in f_fs.items():
-        p1 = lm_avg(f1, s_key)
-        p2 = lm_avg(f2, s_key)
-        p3 = lm_avg(f3, s_key)
-        d12 = (p2 - p1)
-        d23 = (p3 - p2)
-        j0 = p1 - d12 * 0.45
-        j1 = 0.5 * (p1 + p2)
-        j2 = 0.5 * (p2 + p3)
-        j3 = p3 + d23 * 0.55
-        add_bone(f"{side_name}Hand{fname}1", j0, j1, f"{side_name}Hand", False)
-        add_bone(f"{side_name}Hand{fname}2", j1, j2, f"{side_name}Hand{fname}1", True)
-        add_bone(f"{side_name}Hand{fname}3", j2, j3, f"{side_name}Hand{fname}2", True)
+    add_bone(f"{side}Shoulder", (0.045 * sg, 0, 1.380), sh, "Spine2")
+    add_bone(f"{side}Arm", sh, el, f"{side}Shoulder", True)
+    add_bone(f"{side}ArmTwist", sh.lerp(el, 0.5), el, f"{side}Arm")
+    add_bone(f"{side}ForeArm", el, wr, f"{side}Arm", True)
+    add_bone(f"{side}ForeArmTwist", el.lerp(wr, 0.5), wr, f"{side}ForeArm")
+    add_bone(f"{side}Hand", wr, wr + h_dir * 0.088, f"{side}ForeArm", True)
 
-    # Legs & Smooth Feet
-    add_bone(f"{side_name}UpLeg",   pt(0.092, -0.012, 0.860), pt(0.098, -0.018, 0.490), "Hips", False)
-    add_bone(f"{side_name}Leg",     pt(0.098, -0.018, 0.490), pt(0.104,  0.010, 0.095), f"{side_name}UpLeg", True)
-    add_bone(f"{side_name}Foot",    pt(0.104,  0.010, 0.095), pt(0.125, -0.105, 0.028), f"{side_name}Leg", True)
-    add_bone(f"{side_name}ToeBase", pt(0.125, -0.105, 0.028), pt(0.132, -0.180, 0.015), f"{side_name}Foot", True)
+    p_c0 = wr + h_dir * 0.012
+    p_c1 = wr + h_dir * 0.090
+    for fname, fy, lens in [
+        ("Index",   0.025, [0.032, 0.022, 0.018]),
+        ("Middle",  0.008, [0.035, 0.025, 0.019]),
+        ("Ring",   -0.009, [0.032, 0.022, 0.018]),
+        ("Pinky",  -0.025, [0.025, 0.018, 0.015]),
+    ]:
+        cur = p_c1 + h_fwd * fy
+        par = f"{side}Hand"
+        for pi, fl in enumerate(lens):
+            nxt = cur + h_dir * fl
+            bn = f"{side}Hand{fname}{pi+1}"
+            add_bone(bn, cur, nxt, par, pi > 0)
+            par = bn; cur = nxt
 
-bpy.ops.armature.select_all(action='SELECT')
-bpy.ops.armature.calculate_roll(type='GLOBAL_POS_Y')
+    t_dir = (h_dir * 0.58 + h_fwd * 0.80 - h_out * 0.15).normalized()
+    t_cur = p_c0 + h_dir * 0.024 + h_fwd * 0.031 - h_out * 0.004
+    par = f"{side}Hand"
+    for pi, tl in enumerate([0.028, 0.024, 0.020]):
+        t_nxt = t_cur + t_dir * tl
+        bn = f"{side}HandThumb{pi+1}"
+        add_bone(bn, t_cur, t_nxt, par, pi > 0)
+        par = bn; t_cur = t_nxt
+
+    hp = Vector((hp_l.x * sg, hp_l.y, hp_l.z))
+    kn = Vector((kn_l.x * sg, kn_l.y, kn_l.z))
+    an = Vector((an_l.x * sg, an_l.y, an_l.z))
+    add_bone(f"{side}UpLeg", hp, kn, "Hips")
+    add_bone(f"{side}Leg", kn, an, f"{side}UpLeg", True)
+    add_bone(f"{side}Foot", an, Vector((an.x, -0.095, 0.025)), f"{side}Leg", True)
+    add_bone(f"{side}ToeBase", Vector((an.x, -0.095, 0.025)), Vector((an.x, -0.155, 0.020)), f"{side}Foot", True)
+
 bpy.ops.object.mode_set(mode='OBJECT')
 print(f"GS_Minimal_Human_Rig created: {len(arm_data.bones)} bones")
 
-# ------------------------------------------------------------------ 3. Clean Skinning
-bpy.ops.object.select_all(action='DESELECT')
-body.select_set(True); arm.select_set(True)
-bpy.context.view_layer.objects.active = arm
-bpy.ops.object.parent_set(type='ARMATURE_AUTO')
+# Parent & attach Armature modifier to all character meshes (keeping Outline after Armature!)
+for mobj in [body_obj, joints_obj, head_obj, v1_obj, v2_obj]:
+    mobj.parent = arm_obj
+    amod = mobj.modifiers.new("Armature", 'ARMATURE')
+    amod.object = arm_obj
+    amod.use_deform_preserve_volume = True
+    # Move Armature before Outline so Outline solidifies the deformed mesh!
+    if "Outline" in mobj.modifiers:
+        bpy.context.view_layer.objects.active = mobj
+        bpy.ops.object.modifier_move_to_index(modifier="Armature", index=0)
 
-arm_mod = [m for m in body.modifiers if m.type == 'ARMATURE'][0]
-arm_mod.use_deform_preserve_volume = True
-bpy.context.view_layer.objects.active = body
-bpy.ops.object.modifier_move_to_index(modifier=arm_mod.name, index=0)
-
-bpy.ops.object.mode_set(mode='WEIGHT_PAINT')
-bpy.ops.object.vertex_group_smooth(group_select_mode='BONE_DEFORM', factor=0.35, repeat=2)
-bpy.ops.object.vertex_group_limit_total(group_select_mode='BONE_DEFORM', limit=4)
-bpy.ops.object.vertex_group_normalize_all(group_select_mode='BONE_DEFORM', lock_active=False)
-bpy.ops.object.mode_set(mode='OBJECT')
-
-deform_names = {b.name for b in arm_data.bones if b.use_deform}
-deform_indices = {vg.index for vg in body.vertex_groups if vg.name in deform_names}
-unweighted = sum(1 for v in body.data.vertices if sum(g.weight for g in v.groups if g.group in deform_indices) < 0.01)
-print(f"GS_Minimal_Human_Body unweighted vertices: {unweighted}")
-
-# Rigid Head skinning on V1 Line & V2 Almonds
-for ob in (head, face_v1, face_v2):
-    vg = ob.vertex_groups.new(name="Head")
-    vg.add(list(range(len(ob.data.vertices))), 1.0, 'REPLACE')
-    ob.parent = arm
-    am = ob.modifiers.new("Armature", 'ARMATURE')
-    am.object = arm
-    am.use_deform_preserve_volume = True
-    bpy.context.view_layer.objects.active = ob
-    bpy.ops.object.modifier_move_to_index(modifier=am.name, index=0)
+# Verify 0 unweighted vertices on Body
+unw = sum(1 for v in body_obj.data.vertices if not any(body_obj.vertex_groups[g.group].name != "OutlineScale" and g.weight > 0 for g in v.groups))
+print(f"Body unweighted vertices: {unw}")
 
 bpy.ops.wm.save_as_mainfile(filepath=WIP + "/02_rigged.blend")
-print("SAVED wip/02_rigged.blend")
-
-# ------------------------------------------------------------------ 4. Studio Lighting + QA Renders (Head Close-Up Front/3-4/Side + Full 4-View)
-scene.render.engine = 'BLENDER_EEVEE'
-scene.eevee.taa_render_samples = 16
-scene.view_settings.view_transform = 'Standard'
-scene.render.film_transparent = False
-
-world = bpy.data.worlds.new("SculptStudioWorld")
-scene.world = world; world.use_nodes = True
-wnt = world.node_tree; wnt.nodes.clear()
-wout = wnt.nodes.new("ShaderNodeOutputWorld"); lp = wnt.nodes.new("ShaderNodeLightPath")
-bc = wnt.nodes.new("ShaderNodeBackground"); bc.inputs[0].default_value = (0.935, 0.942, 0.958, 1.0); bc.inputs[1].default_value = 1.0
-ba = wnt.nodes.new("ShaderNodeBackground"); ba.inputs[0].default_value = (0.72, 0.78, 0.90, 1.0); ba.inputs[1].default_value = 0.16
-wm = wnt.nodes.new("ShaderNodeMixShader")
-wnt.links.new(lp.outputs["Is Camera Ray"], wm.inputs["Fac"])
-wnt.links.new(ba.outputs["Background"], wm.inputs[1]); wnt.links.new(bc.outputs["Background"], wm.inputs[2])
-wnt.links.new(wm.outputs["Shader"], wout.inputs["Surface"])
-
-def add_sun(name, rot_deg, energy):
-    ld = bpy.data.lights.new(name, 'SUN'); ld.energy = energy
-    lo = bpy.data.objects.new(name, ld)
-    lo.rotation_euler = tuple(math.radians(a) for a in rot_deg)
-    scene.collection.objects.link(lo)
-
-add_sun("Key",  (40, 18, -36), 2.3)
-add_sun("Fill", (65, 0,  140), 0.35)
-
-cd = bpy.data.cameras.new("Cam"); cd.lens = 65
-cam = bpy.data.objects.new("Cam", cd); scene.collection.objects.link(cam); scene.camera = cam
-
-def look_at(obj, loc, target):
-    obj.location = Vector(loc)
-    obj.rotation_euler = (Vector(target) - obj.location).to_track_quat('-Z', 'Y').to_euler()
-
-# Head close-ups: V1 Front, V2 Front, V2 3/4, V2 Side (check NO ears, NO mouth, NO nose detail, flush almonds!)
-scene.render.resolution_x = 420; scene.render.resolution_y = 420
-cd.lens = 80
-face_v1.hide_render = False; face_v2.hide_render = True
-look_at(cam, (0.0, -0.92, 1.63), (0.0, -0.02, 1.63))
-scene.render.filepath = WIP + "/qa_h_v1.png"; bpy.ops.render.render(write_still=True)
-
-face_v1.hide_render = True; face_v2.hide_render = False
-look_at(cam, (0.0, -0.92, 1.63), (0.0, -0.02, 1.63))
-scene.render.filepath = WIP + "/qa_h_v2f.png"; bpy.ops.render.render(write_still=True)
-
-look_at(cam, (0.52, -0.76, 1.65), (0.0, -0.02, 1.63))
-scene.render.filepath = WIP + "/qa_h_v234.png"; bpy.ops.render.render(write_still=True)
-
-look_at(cam, (0.92, -0.02, 1.63), (0.0, -0.02, 1.63))
-scene.render.filepath = WIP + "/qa_h_v2s.png"; bpy.ops.render.render(write_still=True)
-
-# Full body 4 views
-cd.lens = 58
-scene.render.resolution_x = 480; scene.render.resolution_y = 720
-for vn, cp in [("front", (0.0, -3.55, 0.92)), ("34", (2.05, -2.90, 0.96)), ("side", (3.55, 0.0, 0.92)), ("back", (0.0, 3.55, 0.92))]:
-    look_at(cam, cp, (0.0, 0.0, 0.90))
-    scene.render.filepath = f"{WIP}/qa_b_{vn}.png"
-    bpy.ops.render.render(write_still=True)
-
-print("PHASE 2 QA DONE")
+print("PHASE 2 COMPLETE")

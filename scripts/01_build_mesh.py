@@ -1,345 +1,489 @@
-"""Phase 1 (v2): GS Minimal Human — Smooth sculptural anatomical male body (~1.80m, ~7.5 heads tall, NO toes) + sleek sculpted minimalist mannequin head (cranium, jaw, chin volume — ZERO ears/mouth/nostrils/sockets!) + flush V1 Line + V2 Horizontal Almond Eyes (8 shape keys)."""
-import bpy, bmesh, math, json
-from mathutils import Vector
+"""Phase 1: Build GS Minimal Human (v2) — Low-Poly Segmented Articulated Figure.
+Clean beveled boxy/faceted segments (chest, waist, pelvis, slim tapered limbs, boxy hands & shoe blocks),
+dark ball joints at every seam, clean sphere head on short neck, flush V1 horizontal line & V2 horizontal almonds (8 expressions).
+No muscles, no anatomy, no ears, no mouth, no nose, no toes.
+"""
+import bpy, bmesh, math, json, os
+from mathutils import Vector, Matrix, Euler
 from mathutils.bvhtree import BVHTree
 
 ROOT = "/workspace/characters/gs-minimal-human"
 WIP = ROOT + "/wip"
-BUNDLE = "/workspace/characters/blue-scarf-stickman/wip-hands/base-bundle/human-base-meshes-bundle-v1.4.1/human_base_meshes_bundle.blend"
+os.makedirs(WIP, exist_ok=True)
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 scene = bpy.context.scene
 
-with bpy.data.libraries.load(BUNDLE, link=False) as (df, dt):
-    dt.objects = ["GEO-body_male_stylized"]
+# ==============================================================================
+# PROPORTIONS (~1.78m total, ~7.1 heads tall, head slightly larger for readability)
+# ==============================================================================
+HEAD_R = 0.125
+HEAD_C = Vector((0.0, 0.0, 1.650))     # top = 1.775m, chin = 1.525m
+NECK_BOT = 1.445
+NECK_TOP = 1.535
 
-body = dt.objects[0]
-body.name = "GS_Minimal_Human_Body"
-scene.collection.objects.link(body)
-body.modifiers.clear()
-if body.animation_data:
-    body.animation_data_clear()
-body.location = (0, 0, 0); body.rotation_euler = (0, 0, 0); body.scale = (1, 1, 1)
+# Torso segments (crisp beveled blocks with clean ~1.4cm joint gaps)
+CHEST_BOT = 1.135
+CHEST_TOP = 1.440
+WAIST_BOT = 1.015
+WAIST_TOP = 1.118
+PELVIS_BOT = 0.858
+PELVIS_TOP = 0.998
 
-HEAD_ALL_FS = {44, 37, 28, 27, 29, 45, 47, 48, 46, 49}
-NECK_FS = {6}
-TOE_FS = {318, 319, 320, 321, 322}
-HAND_FS = {273, 359, 285, 284, 278, 283, 282, 277, 279, 272, 280, 274, 275, 281, 286, 276}
-BODY_PLANES_FS = {6, 256, 257, 258, 259, 260, 262, 263, 288}
+# Joint centers (in A-pose: arms angled ~34 deg down from horizontal)
+SHOULDER_L = Vector((0.194, 0.0, 1.378))
+ARM_DIR_L = Vector((math.cos(math.radians(-42)), 0.0, math.sin(math.radians(-42)))).normalized()
+UPPER_ARM_LEN = 0.275
+FOREARM_LEN = 0.255
+ELBOW_L = SHOULDER_L + ARM_DIR_L * UPPER_ARM_LEN
+WRIST_L = ELBOW_L + ARM_DIR_L * FOREARM_LEN
 
-mesh = body.data
-fs_attr = mesh.attributes.get(".sculpt_face_set")
-poly_fs = [int(fs_attr.data[p.index].value) if fs_attr else 0 for p in mesh.polygons]
+HIP_L = Vector((0.095, 0.0, 0.865))
+KNEE_L = Vector((0.098, -0.008, 0.470))
+ANKLE_L = Vector((0.098, 0.0, 0.088))
 
-bm = bmesh.new()
-bm.from_mesh(mesh)
-bm.verts.ensure_lookup_table()
-bm.faces.ensure_lookup_table()
+def mir(v): return Vector((-v.x, v.y, v.z))
 
-fs_layer = bm.faces.layers.int.new("orig_fs")
-for i, f in enumerate(bm.faces):
-    f[fs_layer] = poly_fs[i]
+# Collect parts as (mesh_obj, bone_name, is_joint, is_finger)
+PARTS = []
 
-# ------------------------------------------------------------------ 1. Remove CC0 Head (ears, mouth, nostrils, sockets) & Cap Neck Top cleanly
-del_head = [f for f in bm.faces if f[fs_layer] in HEAD_ALL_FS or (f[fs_layer] in NECK_FS and f.calc_center_median().z > 1.535)]
-bmesh.ops.delete(bm, geom=del_head, context='FACES')
-bm.edges.ensure_lookup_table()
-# Sculpt neck into a sleek, continuous designer-mannequin cylinder flowing cleanly into skull base (zero throat crease or collar lip!)
-neck_verts_smooth = [v for v in bm.verts if v.co.z > 1.38 and abs(v.co.x) < 0.11]
-for _ in range(8):
-    bmesh.ops.smooth_vert(bm, verts=neck_verts_smooth, factor=0.65, use_axis_x=True, use_axis_y=True, use_axis_z=False)
-for v in bm.verts:
-    if v.co.z > 1.40 and abs(v.co.x) < 0.095:
-        t = min(1.0, (v.co.z - 1.40) / 0.12)
-        cy = 0.006
-        dx, dy = v.co.x, v.co.y - cy
-        r = math.hypot(dx, dy)
-        if r > 1e-5:
-            # Target sleek mannequin neck radius ~0.056m at base tapering gently to 0.052m entering skull
-            target_r = 0.058 - 0.006 * t
-            blend = 0.85 * t
-            new_r = r * (1.0 - blend) + target_r * blend
-            v.co.x = dx / r * new_r
-            v.co.y = cy + dy / r * new_r
-neck_b = [e for e in bm.edges if e.is_boundary and e.verts[0].co.z > 1.40]
-if neck_b:
-    nvs = list({v for e in neck_b for v in e.verts})
-    nc = sum((v.co for v in nvs), Vector()) / len(nvs)
-    ext = bmesh.ops.extrude_edge_only(bm, edges=neck_b)
-    top_vs = [g for g in ext["geom"] if isinstance(g, bmesh.types.BMVert)]
-    top_es = [g for g in ext["geom"] if isinstance(g, bmesh.types.BMEdge) and all(v in top_vs for v in g.verts)]
-    for v in top_vs:
-        v.co.x = nc.x + (v.co.x - nc.x) * 0.90
-        v.co.y = nc.y + (v.co.y - nc.y) * 0.90
-        v.co.z += 0.055
-    cap = bm.verts.new(Vector((nc.x, nc.y, nc.z + 0.07)))
-    for e in top_es:
-        try: bm.faces.new((e.verts[0], e.verts[1], cap))
-        except ValueError: pass
+def new_obj(name, bm, bone_name, is_joint=False, is_finger=False, smooth=False):
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me); bm.free()
+    obj = bpy.data.objects.new(name, me)
+    scene.collection.objects.link(obj)
+    for p in me.polygons:
+        p.use_smooth = smooth
+    PARTS.append((obj, bone_name, is_joint, is_finger))
+    return obj
 
-# ------------------------------------------------------------------ 2. Remove Toes & Cap into Sleek Smooth Sock/Shoe-Like Feet (NO toes!)
-toe_faces = [f for f in bm.faces if f[fs_layer] in TOE_FS]
-bmesh.ops.delete(bm, geom=toe_faces, context='FACES')
-bm.edges.ensure_lookup_table(); bm.verts.ensure_lookup_table()
+def make_beveled_taper_box(name, z0, z1, wx0, wy0, wx1, wy1, bone_name, bevel_w=0.014, bevel_segs=2, y_off0=0.0, y_off1=0.0, mid_z=None, mid_wx=None, mid_wy=None):
+    """Build a crisp, sculptural beveled low-poly box segment along Z."""
+    bm = bmesh.new()
+    if mid_z is not None:
+        rings = [
+            (z0, wx0, wy0, y_off0),
+            (mid_z, mid_wx, mid_wy, (y_off0 + y_off1) * 0.5),
+            (z1, wx1, wy1, y_off1),
+        ]
+    else:
+        rings = [(z0, wx0, wy0, y_off0), (z1, wx1, wy1, y_off1)]
 
-for sx in (-1.0, 1.0):
-    foot_b = [e for e in bm.edges if e.is_boundary and ((e.verts[0].co.x > 0) == (sx > 0)) and e.verts[0].co.z < 0.12]
-    if not foot_b: continue
-    bvs = list({v for e in foot_b for v in e.verts})
-    cx = sum(v.co.x for v in bvs) / len(bvs)
-    cy = sum(v.co.y for v in bvs) / len(bvs)
-    cz = sum(v.co.z for v in bvs) / len(bvs)
-    curr = foot_b
-    for sc, dy, zd in [(0.86, -0.022, 0.002), (0.58, -0.042, 0.005), (0.26, -0.056, 0.007)]:
-        ext = bmesh.ops.extrude_edge_only(bm, edges=curr)
-        nvs = [g for g in ext["geom"] if isinstance(g, bmesh.types.BMVert)]
-        nes = [g for g in ext["geom"] if isinstance(g, bmesh.types.BMEdge) and all(v in nvs for v in g.verts)]
-        for v in nvs:
-            v.co.x = cx + (v.co.x - cx) * sc
-            v.co.y = cy + dy
-            v.co.z = max(0.0, cz + (v.co.z - cz) * sc - zd)
-            if v.co.z < 0.004: v.co.z = 0.0
-        curr = nes
-    tip = bm.verts.new(Vector((cx, cy - 0.062, max(0.010, cz * 0.42))))
-    for e in curr:
-        try: bm.faces.new((e.verts[0], e.verts[1], tip))
-        except ValueError: pass
+    # 8-point chamfered octagon cross-section (boxy with subtle corner chamfers)
+    def ring_verts(z, wx, wy, yo):
+        c = 0.72  # boxy corner factor
+        pts = [
+            ( wx,      wy*c), ( wx*c,  wy),
+            (-wx*c,    wy),   (-wx,    wy*c),
+            (-wx,     -wy*c), (-wx*c, -wy),
+            ( wx*c,   -wy),   ( wx,   -wy*c),
+        ]
+        return [bm.verts.new(Vector((px, py + yo, z))) for px, py in pts]
 
-foot_vs = [v for v in bm.verts if v.co.z < 0.095 and v.co.y < -0.02]
-sole_vs = {v for v in foot_vs if v.co.z < 0.005}
-upper_f = [v for v in foot_vs if v not in sole_vs]
-for _ in range(12):
-    bmesh.ops.smooth_vert(bm, verts=upper_f, factor=0.50, use_axis_x=True, use_axis_y=True, use_axis_z=True)
-for v in sole_vs: v.co.z = 0.0
+    vrings = [ring_verts(*r) for r in rings]
+    n = len(vrings[0])
+    for ri in range(len(vrings) - 1):
+        r0, r1 = vrings[ri], vrings[ri+1]
+        for i in range(n):
+            j = (i + 1) % n
+            bm.faces.new((r0[i], r0[j], r1[j], r1[i]))
+    bm.faces.new(list(reversed(vrings[0])))
+    bm.faces.new(vrings[-1])
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bmesh.ops.bevel(bm, geom=list(bm.edges), offset=bevel_w, segments=bevel_segs, affect='EDGES', clamp_overlap=True)
+    return new_obj(name, bm, bone_name, smooth=False)
 
-# ------------------------------------------------------------------ 3. Smooth Body Planes & Hands into Sleek Designer-Mannequin Finish
-body_vs, hand_vs = set(), set()
-for f in bm.faces:
-    fid = f[fs_layer]
-    if fid in BODY_PLANES_FS:
-        for v in f.verts: body_vs.add(v)
-    elif fid in HAND_FS:
-        for v in f.verts: hand_vs.add(v)
+def make_limb_segment(name, p0, p1, r0, r1, bone_name, sides=8, inset=0.022, bevel_w=0.008, scale_y=1.0, is_finger=False):
+    """Build a slim, tapered, crisp low-poly chamfered limb segment between p0 and p1."""
+    axis = (p1 - p0)
+    L = axis.length
+    d = axis.normalized()
+    a0 = p0 + d * inset
+    a1 = p1 - d * inset
+    seg_len = max(0.01, (a1 - a0).length)
 
-for _ in range(5):
-    bmesh.ops.smooth_vert(bm, verts=list(body_vs), factor=0.42, use_axis_x=True, use_axis_y=True, use_axis_z=True)
-for _ in range(3):
-    bmesh.ops.smooth_vert(bm, verts=list(hand_vs), factor=0.35, use_axis_x=True, use_axis_y=True, use_axis_z=True)
+    # Local orthonormal basis
+    ref = Vector((0, 1, 0)) if abs(d.y) < 0.9 else Vector((1, 0, 0))
+    u = d.cross(ref).normalized()
+    v = d.cross(u).normalized()
 
-min_z = min(v.co.z for v in bm.verts)
-if abs(min_z) > 1e-5:
-    for v in bm.verts: v.co.z = max(0.0, v.co.z - min_z)
+    bm = bmesh.new()
+    # Slight mid-ring taper for sleek graphic silhouette (not a raw straight pipe!)
+    rm = (r0 * 0.52 + r1 * 0.48) * 1.04
+    stations = [(0.0, r0), (0.45, rm), (1.0, r1)]
+    rings = []
+    for t, rad in stations:
+        c = a0.lerp(a1, t)
+        ring = []
+        for i in range(sides):
+            ang = (i + 0.5) / sides * 2.0 * math.pi  # rotated so flat faces align to front/side!
+            pt = c + u * (math.cos(ang) * rad) + v * (math.sin(ang) * rad * scale_y)
+            ring.append(bm.verts.new(pt))
+        rings.append(ring)
 
-bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    for ri in range(len(rings) - 1):
+        rA, rB = rings[ri], rings[ri+1]
+        for i in range(sides):
+            j = (i + 1) % sides
+            bm.faces.new((rA[i], rA[j], rB[j], rB[i]))
+    bm.faces.new(list(reversed(rings[0])))
+    bm.faces.new(rings[-1])
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    # Bevel the end cap rims so each segment reads as a machined/designed low-poly piece
+    cap_edges = [e for e in bm.edges if any(len(f.verts) == sides for f in e.link_faces)]
+    if cap_edges and bevel_w > 0:
+        bmesh.ops.bevel(bm, geom=cap_edges, offset=bevel_w, segments=1, affect='EDGES', clamp_overlap=True)
+    return new_obj(name, bm, bone_name, is_finger=is_finger, smooth=False)
 
-# Extract landmarks before saving
-lm = {}
-for f in bm.faces:
-    fid = f[fs_layer]
-    c = f.calc_center_median()
-    side = "L" if c.x > 0.002 else ("R" if c.x < -0.002 else "C")
-    lm.setdefault(f"{fid}_{side}", []).append(c.copy())
-landmarks = {k: {"avg": list(sum(pts, Vector()) / len(pts))} for k, pts in lm.items()}
+def make_joint_ball(name, center, radius, bone_name, segs=12, rings=8):
+    """Dark low-poly sphere joint nested cleanly between segments."""
+    bm = bmesh.new()
+    bmesh.ops.create_uvsphere(bm, u_segments=segs, v_segments=rings, radius=radius, matrix=Matrix.Translation(center))
+    return new_obj(name, bm, bone_name, is_joint=True, smooth=True)
 
-bm.to_mesh(mesh); bm.free()
-for p in mesh.polygons: p.use_smooth = True
+# ==============================================================================
+# 1. TORSO BLOCKS (Chest, Waist, Pelvis) & NECK
+# ==============================================================================
+# Chest block: broad shoulders tapering cleanly to ribcage (balanced, zero muscles)
+make_beveled_taper_box(
+    "Seg_Chest", CHEST_BOT, CHEST_TOP,
+    wx0=0.112, wy0=0.072,
+    wx1=0.156, wy1=0.086,
+    bone_name="Spine2",
+    bevel_w=0.016, bevel_segs=2,
+    mid_z=1.345, mid_wx=0.166, mid_wy=0.090
+)
+# Waist / Abdomen block: compact clean articulated midsection
+make_beveled_taper_box(
+    "Seg_Waist", WAIST_BOT, WAIST_TOP,
+    wx0=0.102, wy0=0.068,
+    wx1=0.106, wy1=0.070,
+    bone_name="Spine",
+    bevel_w=0.012, bevel_segs=2
+)
+# Pelvis block: clean tapered hip block (narrower than shoulders)
+make_beveled_taper_box(
+    "Seg_Pelvis", PELVIS_BOT, PELVIS_TOP,
+    wx0=0.088, wy0=0.068,
+    wx1=0.124, wy1=0.076,
+    bone_name="Hips",
+    bevel_w=0.014, bevel_segs=2,
+    mid_z=0.925, mid_wx=0.122, mid_wy=0.078
+)
+# Short clean neck segment
+make_limb_segment("Seg_Neck", Vector((0, 0, NECK_BOT)), Vector((0, 0, NECK_TOP)),
+                  r0=0.044, r1=0.040, bone_name="Neck", sides=10, inset=0.005, bevel_w=0.006)
 
-# ------------------------------------------------------------------ 4. Build Sleek Sculpted Minimalist Human Mannequin Head (All-Quad Subdivided!)
-# Adult male head proportions (~0.24 m tall -> 1.795 / 0.24 = 7.48 heads tall!):
-# - Smooth ovoid cranium (width ~0.160 m, depth ~0.205 m)
-# - Tapered sculptural masculine jawline & smooth chin volume
-# - Subtle smooth brow/face curvature, ZERO ears, ZERO mouth, ZERO nostrils, ZERO eye-socket holes!
-HEAD_ORIGIN = Vector((0.0, -0.022, 1.650))
+# Torso joint cores (dark charcoal articulated spacers)
+make_joint_ball("Joint_WaistTop", Vector((0, 0, (CHEST_BOT + WAIST_TOP)*0.5)), 0.062, "Spine1")
+make_joint_ball("Joint_WaistBot", Vector((0, 0, (WAIST_BOT + PELVIS_TOP)*0.5)), 0.062, "Spine")
+make_joint_ball("Joint_NeckBase", Vector((0, 0, NECK_BOT + 0.004)), 0.042, "Neck")
 
-bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0, 0, 0))
-head = bpy.context.active_object
-head.name = "GS_Minimal_Human_Head"
-sub = head.modifiers.new("Subdiv", 'SUBSURF')
-sub.levels = 4; sub.render_levels = 4
-cast = head.modifiers.new("ToSphere", 'CAST')
-cast.cast_type = 'SPHERE'; cast.factor = 1.0; cast.radius = 1.0; cast.use_radius_as_size = True
+# ==============================================================================
+# 2. LIMBS (Slim, Long, Tapered Low-Poly Segments + Dark Ball Joints)
+# ==============================================================================
+for side, sg in [("Left", 1.0), ("Right", -1.0)]:
+    sh = Vector((SHOULDER_L.x * sg, SHOULDER_L.y, SHOULDER_L.z))
+    el = Vector((ELBOW_L.x * sg, ELBOW_L.y, ELBOW_L.z))
+    wr = Vector((WRIST_L.x * sg, WRIST_L.y, WRIST_L.z))
+    hp = Vector((HIP_L.x * sg, HIP_L.y, HIP_L.z))
+    kn = Vector((KNEE_L.x * sg, KNEE_L.y, KNEE_L.z))
+    an = Vector((ANKLE_L.x * sg, ANKLE_L.y, ANKLE_L.z))
 
-dg = bpy.context.evaluated_depsgraph_get()
-hm = bpy.data.meshes.new_from_object(head.evaluated_get(dg), depsgraph=dg)
-old_hm = head.data; head.modifiers.clear(); head.data = hm; bpy.data.meshes.remove(old_hm)
+    # Joints
+    make_joint_ball(f"Joint_{side}Shoulder", sh, 0.043, f"{side}Arm")
+    make_joint_ball(f"Joint_{side}Elbow", el, 0.035, f"{side}ForeArm")
+    make_joint_ball(f"Joint_{side}Wrist", wr, 0.026, f"{side}Hand")
+    make_joint_ball(f"Joint_{side}Hip", hp, 0.052, f"{side}UpLeg")
+    make_joint_ball(f"Joint_{side}Knee", kn, 0.041, f"{side}Leg")
+    make_joint_ball(f"Joint_{side}Ankle", an, 0.031, f"{side}Foot")
 
-# Sculpt unit sphere -> sleek minimalist anatomical adult male mannequin head!
-for v in head.data.vertices:
-    p = v.co.normalized()  # unit sphere: x in [-1,1], y in [-1,1] (-Y=front, +Y=back), z in [-1,1]
-    ux, uy, uz = p.x, p.y, p.z
+    # Arm segments (slim, tapered, 8-sided crisp facets)
+    make_limb_segment(f"Seg_{side}UpperArm", sh, el, 0.046, 0.035, f"{side}Arm", sides=8, inset=0.022, bevel_w=0.007)
+    make_limb_segment(f"Seg_{side}ForeArm", el, wr, 0.035, 0.026, f"{side}ForeArm", sides=8, inset=0.020, bevel_w=0.006)
 
-    # Base cranium ellipsoid: width 0.080m (16cm), depth 0.102m (20.4cm), height 0.122m (24.4cm)
-    x = ux * 0.080
-    y = uy * 0.100
-    z = uz * 0.124
+    # Leg segments (slim, long, tapered, 8-sided crisp facets)
+    make_limb_segment(f"Seg_{side}Thigh", hp, kn, 0.062, 0.043, f"{side}UpLeg", sides=8, inset=0.024, bevel_w=0.009)
+    make_limb_segment(f"Seg_{side}Shin", kn, an, 0.042, 0.030, f"{side}Leg", sides=8, inset=0.022, bevel_w=0.007)
 
-    # Smooth continuous back-of-skull fullness (zero ridge at uz=0!)
-    back_skull = max(0.0, uy) * math.exp(-((uz - 0.28) / 0.42) ** 2)
-    y += 0.012 * back_skull
-    x *= (1.0 + 0.035 * math.exp(-((uz - 0.35) / 0.45) ** 2))
+    # Simple boxy shoe-block foot (no toes, grounded flat at Z = 0.0)
+    bm_f = bmesh.new()
+    # Shoe silhouette: heel at y=+0.055, toe box at y=-0.165, Z=0.000..0.072
+    fx0, fx1 = an.x - 0.042, an.x + 0.042
+    # Bottom ring (Z=0.000) and top ring (sloping down toward toe box)
+    v_b = [
+        bm_f.verts.new(Vector((fx0,  0.055, 0.000))),
+        bm_f.verts.new(Vector((fx1,  0.055, 0.000))),
+        bm_f.verts.new(Vector((fx1 - 0.004, -0.155, 0.000))),
+        bm_f.verts.new(Vector((fx0 + 0.004, -0.155, 0.000))),
+    ]
+    v_t = [
+        bm_f.verts.new(Vector((fx0 + 0.005,  0.048, 0.074))),
+        bm_f.verts.new(Vector((fx1 - 0.005,  0.048, 0.074))),
+        bm_f.verts.new(Vector((fx1 - 0.008, -0.148, 0.042))),
+        bm_f.verts.new(Vector((fx0 + 0.008, -0.148, 0.042))),
+    ]
+    bm_f.faces.new(list(reversed(v_b)))
+    bm_f.faces.new(v_t)
+    for i in range(4):
+        j = (i + 1) % 4
+        bm_f.faces.new((v_b[i], v_b[j], v_t[j], v_t[i]))
+    bmesh.ops.recalc_face_normals(bm_f, faces=bm_f.faces)
+    bmesh.ops.bevel(bm_f, geom=list(bm_f.edges), offset=0.010, segments=2, affect='EDGES', clamp_overlap=True)
+    # Clamp bottom exactly to Z = 0.0
+    min_fz = min(v.co.z for v in bm_f.verts)
+    for v in bm_f.verts: v.co.z -= min_fz
+    new_obj(f"Seg_{side}Foot", bm_f, f"{side}Foot", smooth=False)
 
-    # Lower face / jaw / chin (uz < 0.0): sleek anatomical taper toward chin & clean jawline!
-    if uz < 0.0:
-        t = -uz  # 0 at eye/cheek level -> 1 at bottom of chin
-        # Taper width smoothly toward chin (front tapers narrower than jaw angle)
-        front_fac = max(0.0, -uy)
-        back_fac = max(0.0, uy)
-        x *= (1.0 - 0.42 * (t ** 1.35) - 0.14 * front_fac * t)
-        # Chin projects slightly forward & down cleanly; under-jaw tucks cleanly into neck!
-        y -= 0.018 * front_fac * (t ** 0.9) * (1.0 - 0.35 * t)
-        y -= 0.042 * back_fac * (t ** 1.1)  # tuck back of lower skull cleanly above nape
-        z -= 0.016 * front_fac * (t ** 1.4)  # subtle masculine chin length
+    # Simplified Segmented Low-Poly Hand (boxy palm + 4 segmented fingers + segmented thumb)
+    # Hand local frame: h_dir along forearm, h_fwd = -Y (thumb side), h_up = normal pointing outward/back of hand
+    h_dir = (wr - el).normalized()
+    h_fwd = Vector((0.0, -1.0, 0.0))
+    h_out = h_dir.cross(h_fwd).normalized() * sg
+    if h_out.z < 0: h_out = -h_out
 
-    # Very subtle smooth face-plane flattening across front (uy < -0.5) so 2D almond eyes & horizontal line read crisply!
-    if uy < -0.45 and -0.45 < uz < 0.45:
-        face_w = ((-uy - 0.45) / 0.55) * (1.0 - (uz / 0.45) ** 2)
-        y += 0.004 * face_w  # gentle sculptural plane
+    # Boxy beveled palm block
+    palm_len = 0.078
+    palm_w = 0.076
+    palm_t = 0.028
+    p_c0 = wr + h_dir * 0.012
+    p_c1 = wr + h_dir * (0.012 + palm_len)
+    bm_p = bmesh.new()
+    def p_quad(c, w, t):
+        return [
+            bm_p.verts.new(c - h_fwd*(w*0.5) - h_out*(t*0.5)),
+            bm_p.verts.new(c + h_fwd*(w*0.5) - h_out*(t*0.5)),
+            bm_p.verts.new(c + h_fwd*(w*0.5) + h_out*(t*0.5)),
+            bm_p.verts.new(c - h_fwd*(w*0.5) + h_out*(t*0.5)),
+        ]
+    q0 = p_quad(p_c0, palm_w * 0.78, palm_t * 0.95)
+    q1 = p_quad(p_c1, palm_w, palm_t * 0.85)
+    bm_p.faces.new(list(reversed(q0)))
+    bm_p.faces.new(q1)
+    for i in range(4):
+        j = (i + 1) % 4
+        bm_p.faces.new((q0[i], q0[j], q1[j], q1[i]))
+    bmesh.ops.recalc_face_normals(bm_p, faces=bm_p.faces)
+    bmesh.ops.bevel(bm_p, geom=list(bm_p.edges), offset=0.005, segments=1, affect='EDGES', clamp_overlap=True)
+    new_obj(f"Seg_{side}Palm", bm_p, f"{side}Hand", is_finger=True, smooth=False)
 
-    v.co = HEAD_ORIGIN + Vector((x, y, z))
+    # 4 Segmented Low-Poly Fingers (Index, Middle, Ring, Pinky) — 3 phalanges each
+    f_specs = [
+        ("Index",   0.025, [0.032, 0.022, 0.018], 0.0075),
+        ("Middle",  0.008, [0.035, 0.025, 0.019], 0.0078),
+        ("Ring",   -0.009, [0.032, 0.022, 0.018], 0.0073),
+        ("Pinky",  -0.025, [0.025, 0.018, 0.015], 0.0065),
+    ]
+    for fname, fy, lens, rad in f_specs:
+        cur = p_c1 + h_fwd * fy
+        for pi, fl in enumerate(lens):
+            nxt = cur + h_dir * fl
+            make_limb_segment(
+                f"Seg_{side}{fname}{pi+1}", cur, nxt,
+                rad * (1.0 - 0.12*pi), rad * (0.88 - 0.14*pi),
+                f"{side}Hand{fname}{pi+1}", sides=6, inset=0.001, bevel_w=0.0018, is_finger=True
+            )
+            cur = nxt
 
-for p in head.data.polygons:
-    p.use_smooth = True
+    # Segmented Low-Poly Thumb (3 phalanges angling forward/down)
+    t_dir = (h_dir * 0.58 + h_fwd * 0.80 - h_out * 0.15).normalized()
+    t_cur = p_c0 + h_dir * 0.024 + h_fwd * (palm_w * 0.44) - h_out * 0.004
+    for pi, tl in enumerate([0.028, 0.024, 0.020]):
+        t_nxt = t_cur + t_dir * tl
+        make_limb_segment(
+            f"Seg_{side}Thumb{pi+1}", t_cur, t_nxt,
+            0.0095 * (1.0 - 0.12*pi), 0.0082 * (1.0 - 0.14*pi),
+            f"{side}HandThumb{pi+1}", sides=6, inset=0.001, bevel_w=0.002, is_finger=True
+        )
+        t_cur = t_nxt
 
-# Build BVHTree on the sleek sculpted mannequin head so V1 Line & V2 Horizontal Almonds sit 100% FLUSH!
+# ==============================================================================
+# 3. CLEAN SPHERE HEAD (Blue Scarf Stickman iconic silhouette — zero ears/mouth/nose!)
+# ==============================================================================
 bm_h = bmesh.new()
-bm_h.from_mesh(head.data)
-bvh_h = BVHTree.FromBMesh(bm_h)
-bm_h.free()
+bmesh.ops.create_uvsphere(bm_h, u_segments=32, v_segments=20, radius=HEAD_R, matrix=Matrix.Translation(HEAD_C))
+bmesh.ops.recalc_face_normals(bm_h, faces=bm_h.faces)
+me_h = bpy.data.meshes.new("GS_Minimal_Human_Head")
+bm_h.to_mesh(me_h); bm_h.free()
+head_obj = bpy.data.objects.new("GS_Minimal_Human_Head", me_h)
+scene.collection.objects.link(head_obj)
+for p in me_h.polygons: p.use_smooth = True
 
-FACE_EYE_Z = 1.646  # anatomical eye line on the 1.505..1.775 mannequin head!
+# Build BVHTree on Head for 100% flush face projection
+bm_bvh = bmesh.new(); bm_bvh.from_mesh(me_h)
+bvh_head = BVHTree.FromBMesh(bm_bvh)
+bm_bvh.free()
 
-def project_face_pt(x, z, normal_offset=0.0014):
-    loc, norm, idx, dist = bvh_h.ray_cast(Vector((x, -0.45, z)), Vector((0.0, 1.0, 0.0)))
-    if loc is not None:
-        return loc + norm.normalized() * normal_offset
-    loc2, norm2, _, _ = bvh_h.find_nearest(Vector((x, -0.12, z)))
-    return loc2 + norm2.normalized() * normal_offset
+def proj_to_head(pt, offset=0.0022):
+    """Project a point on the front (-Y) onto the sphere head surface + tiny offset."""
+    d = (pt - HEAD_C).normalized()
+    surf = HEAD_C + d * (HEAD_R + offset)
+    return surf
 
-# ------------------------------------------------------------------ 5. V1 Face: Single Crisp Horizontal Line Wrapping Face Curvature (NO expressions)
-def build_v1_line():
-    bm_l = bmesh.new()
-    NU, NV = 64, 6
-    HALF_W = 0.068
-    HALF_H = 0.0032
-    FRONT_OFF, BACK_OFF = 0.0014, -0.0018
-    fg, bg = [], []
-    for iu in range(NU + 1):
-        u = (iu / NU) * 2.0 - 1.0
-        x = u * HALF_W
-        tip = max(0.0, (abs(u) - 0.88) / 0.12)
-        hs = math.sqrt(max(0.05, 1.0 - tip * tip))
-        rf, rb = [], []
-        for iv in range(NV + 1):
-            v = (iv / NV) * 2.0 - 1.0
-            z = FACE_EYE_Z + v * HALF_H * hs
-            rf.append(bm_l.verts.new(project_face_pt(x, z, FRONT_OFF)))
-            rb.append(bm_l.verts.new(project_face_pt(x, z, BACK_OFF)))
-        fg.append(rf); bg.append(rb)
-    for iu in range(NU):
-        for iv in range(NV):
-            bm_l.faces.new((fg[iu][iv], fg[iu+1][iv], fg[iu+1][iv+1], fg[iu][iv+1]))
-    for iu in range(NU):
-        bm_l.faces.new((bg[iu][0], bg[iu+1][0], fg[iu+1][0], fg[iu][0]))
-        bm_l.faces.new((fg[iu][NV], fg[iu+1][NV], bg[iu+1][NV], bg[iu][NV]))
-    for iv in range(NV):
-        bm_l.faces.new((fg[0][iv], fg[0][iv+1], bg[0][iv+1], bg[0][iv]))
-        bm_l.faces.new((bg[NU][iv], bg[NU][iv+1], fg[NU][iv+1], fg[NU][iv]))
-    bmesh.ops.recalc_face_normals(bm_l, faces=bm_l.faces[:])
-    m = bpy.data.meshes.new("Face_V1_Line_Mesh")
-    bm_l.to_mesh(m); bm_l.free()
-    for p in m.polygons: p.use_smooth = True
-    ob = bpy.data.objects.new("Face_V1_Line", m)
-    scene.collection.objects.link(ob)
-    return ob
+# ==============================================================================
+# 4. V1 FACE: BOLD CRISP HORIZONTAL LINE (Blue Scarf Stickman style, no expressions)
+# ==============================================================================
+bm_v1 = bmesh.new()
+N_U = 40
+half_ang = math.radians(35.0)  # bold horizontal span across front of sphere
+line_h = 0.0086                # crisp bold stroke half-height
+z_eye = HEAD_C.z + 0.002
 
-face_v1 = build_v1_line()
+top_v, bot_v = [], []
+for i in range(N_U + 1):
+    t = i / N_U
+    u = -1.0 + 2.0 * t
+    ang = u * half_ang
+    # Rounded capsule taper at ends (like Blue Scarf Stickman's clean rounded bar!)
+    end_t = max(0.0, 1.0 - (abs(u) - 0.88) / 0.12) if abs(u) > 0.88 else 1.0
+    hh = line_h * math.sqrt(max(0.02, end_t))
+    x = HEAD_R * math.sin(ang)
+    y = -HEAD_R * math.cos(ang)
+    p_top = proj_to_head(Vector((x, y, z_eye + hh)), 0.0024)
+    p_bot = proj_to_head(Vector((x, y, z_eye - hh)), 0.0024)
+    top_v.append(bm_v1.verts.new(p_top))
+    bot_v.append(bm_v1.verts.new(p_bot))
 
-# ------------------------------------------------------------------ 6. V2 Face: Minimalist Flat 2D Horizontal Almond Eyes + 8 Expression Shape Keys
-V2_EXPRESSIONS = ["Neutral", "Blink", "Happy", "Focused", "Angry", "Sad", "Surprised", "Cool"]
+for i in range(N_U):
+    bm_v1.faces.new((bot_v[i], bot_v[i+1], top_v[i+1], top_v[i]))
+bmesh.ops.recalc_face_normals(bm_v1, faces=bm_v1.faces)
+# Thin solidify so line never z-fights at grazing angles
+me_v1 = bpy.data.meshes.new("Face_V1_Line")
+bm_v1.to_mesh(me_v1); bm_v1.free()
+v1_obj = bpy.data.objects.new("Face_V1_Line", me_v1)
+scene.collection.objects.link(v1_obj)
+for p in me_v1.polygons: p.use_smooth = True
 
-def eval_almond_pt(u, v, side, expr):
-    # Eye width = 0.031 m (half_w = 0.0155 m), centers at ±0.0315 m -> inner spacing = 0.032 m (~1 eye-width apart!)
-    cx = side * 0.0315
-    cz = FACE_EYE_Z
-    almond_env = (max(0.0, 1.0 - u * u)) ** 0.78
-    rx, ry, rot, dz = 0.0155, 0.0066, 0.0, 0.0
+# ==============================================================================
+# 5. V2 FACE: TWO MINIMALIST FLAT 2D BLACK HORIZONTAL ALMOND EYES (8 EXPRESSIONS)
+# ==============================================================================
+# Well spaced (~1 eye-width apart): eye width ~0.036m, center-to-center ~0.072m -> cx = ±0.036m
+EYE_CX = 0.042
+EYE_RX = 0.0220
+EYE_RZ = 0.0094
+N_RING = 28
 
-    if expr == "Neutral":
-        lx, ly = u * rx, v * ry * almond_env
-    elif expr == "Blink":
-        lx = u * 0.0165
-        ly = v * 0.0015 * ((max(0.0, 1.0 - u * u)) ** 0.45)
-        dz = -0.001
+def almond_local(theta, expr="Neutral", side=1.0):
+    """Return local (dx, dz) on tangent plane for horizontal almond eye + expression."""
+    cu, su = math.cos(theta), math.sin(theta)
+    almond_z = su * (1.0 - 0.52 * (cu * cu))
+    dx = EYE_RX * cu
+    dz = EYE_RZ * almond_z
+
+    if expr == "Blink":
+        dz *= 0.14
     elif expr == "Happy":
-        thick = 0.0024 * ((max(0.0, 1.0 - u * u)) ** 0.40)
-        lx = u * 0.0160
-        ly = (0.0062 * (1.0 - u * u) - 0.0020) + v * thick
-        dz = 0.0015
+        dz = dz * 0.42 + 0.0072 * (1.0 - cu * cu)
     elif expr == "Focused":
-        lx, ly, rot = u * 0.0162, v * 0.0042 * almond_env, side * math.radians(10.0)
+        dz *= 0.56
+        dx *= 1.06
+        dz += 0.0022 * (cu * side)
     elif expr == "Angry":
-        lx, ly, rot, dz = u * 0.0168, v * 0.0040 * almond_env, side * math.radians(20.0), -0.001
+        # Outer corner UP, inner corner DOWN (sharp V-knit!)
+        dz *= 0.62
+        dz += 0.0058 * (cu * side)
     elif expr == "Sad":
-        lx, ly, rot, dz = u * 0.0155, v * 0.0052 * almond_env, -side * math.radians(16.0), -0.002
+        # Outer corner DOWN, inner corner UP (gentle droop!)
+        dz *= 0.68
+        dz -= 0.0052 * (cu * side)
     elif expr == "Surprised":
-        lx = u * 0.0165
-        ly = v * 0.0102 * ((max(0.0, 1.0 - u * u)) ** 0.62)
-        dz = 0.002
+        dx *= 1.08
+        dz = EYE_RZ * 1.65 * su * (1.0 - 0.25 * (cu * cu))
     elif expr == "Cool":
-        lx = u * 0.0165
-        v_c = v if v < 0.0 else v * 0.14
-        ly = v_c * 0.0064 * almond_env
-        dz = -0.0005
+        if su > 0:
+            dz = 0.0015 * (1.0 - 0.3 * cu * cu)
+        else:
+            dz *= 0.85
+    return dx, dz
 
-    return cx + (lx * math.cos(rot) - ly * math.sin(rot)), cz + dz + (lx * math.sin(rot) + ly * math.cos(rot))
+def eye_pt_3d(cx, dx, dz):
+    """Map local eye (dx, dz) smoothly onto the front sphere head surface."""
+    x = cx + dx
+    z = z_eye + dz
+    y = -math.sqrt(max(0.001, HEAD_R * HEAD_R - x * x - (z - HEAD_C.z) ** 2))
+    return proj_to_head(Vector((x, y, z)), 0.0025)
 
-def build_v2_almonds():
-    bm_e = bmesh.new()
-    NU, NV = 28, 10
-    FRONT_OFF, BACK_OFF = 0.0014, -0.0018
-    vert_meta = []
-    for side in (-1, 1):
-        fg, bg = [], []
-        for iu in range(NU + 1):
-            u = (iu / NU) * 2.0 - 1.0
-            rf, rb = [], []
-            for iv in range(NV + 1):
-                v = (iv / NV) * 2.0 - 1.0
-                x, z = eval_almond_pt(u, v, side, "Neutral")
-                rf.append(bm_e.verts.new(project_face_pt(x, z, FRONT_OFF)))
-                vert_meta.append((u, v, side, True))
-                rb.append(bm_e.verts.new(project_face_pt(x, z, BACK_OFF)))
-                vert_meta.append((u, v, side, False))
-            fg.append(rf); bg.append(rb)
-        for iu in range(NU):
-            for iv in range(NV):
-                bm_e.faces.new((fg[iu][iv], fg[iu+1][iv], fg[iu+1][iv+1], fg[iu][iv+1]))
-        for iu in range(NU):
-            bm_e.faces.new((bg[iu][0], bg[iu+1][0], fg[iu+1][0], fg[iu][0]))
-            bm_e.faces.new((fg[iu][NV], fg[iu+1][NV], bg[iu+1][NV], bg[iu][NV]))
-        for iv in range(NV):
-            bm_e.faces.new((fg[0][iv], fg[0][iv+1], bg[0][iv+1], bg[0][iv]))
-            bm_e.faces.new((bg[NU][iv], bg[NU][iv+1], fg[NU][iv+1], fg[NU][iv]))
-    bmesh.ops.recalc_face_normals(bm_e, faces=bm_e.faces[:])
-    m = bpy.data.meshes.new("Face_V2_Almonds_Mesh")
-    bm_e.to_mesh(m); bm_e.free()
-    for p in m.polygons: p.use_smooth = True
-    ob = bpy.data.objects.new("Face_V2_Almonds", m)
-    scene.collection.objects.link(ob)
-    ob.shape_key_add(name="Basis", from_mix=False)
-    for expr in V2_EXPRESSIONS[1:]:
-        sk = ob.shape_key_add(name=expr, from_mix=False)
-        for vi, (u, v, side, is_front) in enumerate(vert_meta):
-            x, z = eval_almond_pt(u, v, side, expr)
-            sk.data[vi].co = project_face_pt(x, z, FRONT_OFF if is_front else BACK_OFF)
-        sk.value = 0.0
-    return ob
+bm_v2 = bmesh.new()
+eye_meta = []
+for side in (-1.0, 1.0):
+    cx = side * EYE_CX
+    vc = bm_v2.verts.new(eye_pt_3d(cx, 0.0, 0.0))
+    eye_meta.append((vc, side, True, 0.0))
+    ring = []
+    for i in range(N_RING):
+        th = (i / N_RING) * 2.0 * math.pi
+        dx, dz = almond_local(th, "Neutral", side)
+        v = bm_v2.verts.new(eye_pt_3d(cx, dx, dz))
+        ring.append(v)
+        eye_meta.append((v, side, False, th))
+    for i in range(N_RING):
+        j = (i + 1) % N_RING
+        bm_v2.faces.new((vc, ring[i], ring[j]))
 
-face_v2 = build_v2_almonds()
+bmesh.ops.recalc_face_normals(bm_v2, faces=bm_v2.faces)
+for f in bm_v2.faces:
+    if f.normal.y > 0: f.normal_flip()
 
-total_h = max(v.co.z for v in head.data.vertices)
+bm_v2.verts.index_update()
+bm_v2.verts.ensure_lookup_table()
+vert_specs = [(v.index, side, is_c, th) for (v, side, is_c, th) in eye_meta]
+
+me_v2 = bpy.data.meshes.new("Face_V2_Almonds")
+bm_v2.to_mesh(me_v2); bm_v2.free()
+v2_obj = bpy.data.objects.new("Face_V2_Almonds", me_v2)
+scene.collection.objects.link(v2_obj)
+for p in me_v2.polygons: p.use_smooth = True
+
+v2_obj.shape_key_add(name="Basis", from_mix=False)
+for expr in ["Blink", "Happy", "Focused", "Angry", "Sad", "Surprised", "Cool"]:
+    sk = v2_obj.shape_key_add(name=expr, from_mix=False)
+    for vi, side, is_c, th in vert_specs:
+        cx = side * EYE_CX
+        if is_c:
+            _, dz_t = almond_local(math.pi * 0.5, expr, side)
+            _, dz_b = almond_local(-math.pi * 0.5, expr, side)
+            sk.data[vi].co = eye_pt_3d(cx, 0.0, (dz_t + dz_b) * 0.5)
+        else:
+            dx, dz = almond_local(th, expr, side)
+            sk.data[vi].co = eye_pt_3d(cx, dx, dz)
+
+# Merge body segments into two clean meshes (White Segments + Dark Joints) with rigid per-segment vertex groups
+white_objs, joint_objs = [], []
+for obj, bone_name, is_joint, is_finger in PARTS:
+    vg = obj.vertex_groups.new(name=bone_name)
+    vg.add(list(range(len(obj.data.vertices))), 1.0, 'REPLACE')
+    vg_out = obj.vertex_groups.new(name="OutlineScale")
+    vg_out.add(list(range(len(obj.data.vertices))), 0.44 if is_finger else 1.0, 'REPLACE')
+    (joint_objs if is_joint else white_objs).append(obj)
+
+def join_list(objs, final_name):
+    bpy.ops.object.select_all(action='DESELECT')
+    for o in objs: o.select_set(True)
+    bpy.context.view_layer.objects.active = objs[0]
+    bpy.ops.object.join()
+    res = bpy.context.active_object
+    res.name = final_name; res.data.name = final_name
+    return res
+
+body_obj = join_list(white_objs, "GS_Minimal_Human_Body")
+joints_obj = join_list(joint_objs, "GS_Minimal_Human_Joints")
+
+for ho in [head_obj, v1_obj, v2_obj]:
+    vg = ho.vertex_groups.new(name="Head")
+    vg.add(list(range(len(ho.data.vertices))), 1.0, 'REPLACE')
+
+landmarks = {
+    "head_center": list(HEAD_C), "head_r": HEAD_R,
+    "neck_bot": NECK_BOT, "neck_top": NECK_TOP,
+    "chest_bot": CHEST_BOT, "chest_top": CHEST_TOP,
+    "waist_bot": WAIST_BOT, "waist_top": WAIST_TOP,
+    "pelvis_bot": PELVIS_BOT, "pelvis_top": PELVIS_TOP,
+    "shoulder_l": list(SHOULDER_L), "elbow_l": list(ELBOW_L), "wrist_l": list(WRIST_L),
+    "hip_l": list(HIP_L), "knee_l": list(KNEE_L), "ankle_l": list(ANKLE_L),
+}
 with open(WIP + "/landmarks.json", "w") as f:
-    json.dump({"total_height": total_h, "eye_z": FACE_EYE_Z, "landmarks": landmarks}, f, indent=2)
+    json.dump(landmarks, f, indent=2)
 
 bpy.ops.wm.save_as_mainfile(filepath=WIP + "/01_mesh.blend")
-print(f"PHASE 1 v2 SAVED: Body={len(body.data.polygons)}p Head={len(head.data.polygons)}p V1={len(face_v1.data.polygons)}p V2={len(face_v2.data.polygons)}p height={total_h:.3f}m")
+print(f"PHASE 1 v2 (LOW-POLY SEGMENTED) SAVED: Body={len(body_obj.data.polygons)}p Joints={len(joints_obj.data.polygons)}p Head={len(head_obj.data.polygons)}p V1={len(v1_obj.data.polygons)}p V2={len(v2_obj.data.polygons)}p")

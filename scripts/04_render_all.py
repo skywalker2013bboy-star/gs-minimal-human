@@ -30,7 +30,7 @@ def set_bg(transparent=False):
     out = nt.nodes.new("ShaderNodeOutputWorld")
     lp = nt.nodes.new("ShaderNodeLightPath")
     bg_cam = nt.nodes.new("ShaderNodeBackground")
-    bg_cam.inputs[0].default_value = (0.89, 0.91, 0.94, 1.0)
+    bg_cam.inputs[0].default_value = (0.87, 0.89, 0.92, 1.0)
     bg_cam.inputs[1].default_value = 1.0
     bg_env = nt.nodes.new("ShaderNodeBackground")
     bg_env.inputs[0].default_value = (0.14, 0.16, 0.21, 1.0)
@@ -115,19 +115,6 @@ cam = bpy.data.objects.new("MainCam", cd)
 scene.collection.objects.link(cam)
 scene.camera = cam
 
-# Ensure rich smooth 3D stylized light/shadow split + subtle gradient on Mannequin_OffWhite_3D
-m_body = bpy.data.materials.get("Mannequin_OffWhite_3D")
-if m_body and m_body.use_nodes:
-    for node in m_body.node_tree.nodes:
-        if node.type == 'VALTORGB':
-            cr = node.color_ramp
-            cr.interpolation = 'EASE'
-            while len(cr.elements) > 2:
-                cr.elements.remove(cr.elements[-1])
-            cr.elements[0].position = 0.08; cr.elements[0].color = (0.56, 0.60, 0.68, 1.0)
-            cr.elements[1].position = 0.62; cr.elements[1].color = (0.97, 0.96, 0.94, 1.0)
-            e_mid = cr.elements.new(0.28); e_mid.color = (0.76, 0.79, 0.85, 1.0)
-            e_hi  = cr.elements.new(0.88); e_hi.color  = (1.00, 0.99, 0.98, 1.0)
 
 
 def set_cam(loc, target, lens=65.0):
